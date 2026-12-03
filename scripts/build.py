@@ -127,8 +127,11 @@ def entry_html(template: str, entry: dict, site_url: str) -> str:
 def home_html(template: str, latest: dict, site_url: str) -> str:
     website = {"@context": "https://schema.org", "@type": "WebSite", "name": SITE_NAME,
                "alternateName": "James", "url": site_url, "description": HOME_DESCRIPTION}
+    # app.js rewrites the address to /entries/day-N/ while browsing. The base element
+    # keeps relative links (like "entries/") resolving from here when it does.
+    head = '<base href="./" />\n' + json_ld(website)
     return page_html(template, title=HOME_TITLE, description=HOME_DESCRIPTION, canonical=site_url,
-                     image=image_url(site_url, latest), head_extra=json_ld(website),
+                     image=image_url(site_url, latest), head_extra=head,
                      main=entry_markup(latest, "days/" + quote(latest["image"], safe="")))
 
 
