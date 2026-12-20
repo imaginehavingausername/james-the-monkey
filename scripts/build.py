@@ -17,6 +17,18 @@ HOME_TITLE = "James the Monkey | A Daily Illustrated Story"
 HOME_DESCRIPTION = ("James the Monkey is a daily illustrated story. Follow a curious monkey "
                     "named James on his journey, with a new chapter and picture every day.")
 
+# Same markup as LISTEN_ICONS in app.js: a speaker while idle, pause while playing.
+LISTEN_ICONS = (
+    '<svg class="icon-listen" viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+    '<path d="M3.5 9h3l5-4v14l-5-4h-3z" /><path d="M15 9.5a3.5 3.5 0 0 1 0 5" />'
+    '<path d="M18 6.5a7.8 7.8 0 0 1 0 11" /></svg>'
+    '<svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+    '<path d="M9.5 6v12M14.5 6v12" /></svg>'
+)
+# A fixed table rather than mimetypes, whose answers depend on the build machine.
+AUDIO_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".wav": "audio/wav",
+               ".ogg": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac", ".webm": "audio/webm"}
+
 
 def esc(value) -> str:
     return html.escape(str(value), quote=True)
@@ -48,15 +60,42 @@ def json_ld(data: dict) -> str:
     return f'<script type="application/ld+json">{body}</script>\n'
 
 
+def audio_src(entry: dict) -> str:
+    """The entry's narration URL for page markup, or "" when it has none.
+
+    Twin of audioUrl() in app.js. The optional `audio` field is either an absolute
+    http(s) URL (audio hosted elsewhere) or a path inside days/, which is returned
+    relative to the site root like the image. Any other URL scheme is ignored.
+    """
+    audio = entry.get("audio")
+    if not isinstance(audio, str) or not audio.strip():
+        return ""
+    audio = audio.strip()
+    parts = urlsplit(audio)
+    if parts.scheme or parts.netloc:
+        return audio if parts.scheme in ("http", "https") and parts.netloc else ""
+    return "days/" + quote(audio.lstrip("/"), safe="/")
+
+
+def listen_button(src: str) -> str:
+    return (f'<button class="listen-btn" type="button" data-audio="{esc(src)}" data-state="idle" '
+            f'aria-label="Listen to this entry">{LISTEN_ICONS}</button>')
+
+
 def entry_markup(entry: dict, image: str) -> str:
     """Server-side twin of renderEntry() in app.js."""
     paragraphs = [p.strip() for p in re.split(r"\n{2,}", story_text(entry)) if p.strip()]
     story = "".join(f"<p>{esc(p)}</p>" for p in paragraphs)
     date = entry.get("date", "")
     location = entry.get("location") or ""
+    audio = audio_src(entry)
+    listen = f'          {listen_button(audio)}\n' if audio else ""
     return (
         f'<article class="entry" data-day="{int(entry["day"])}">\n'
-        f'        <p class="entry-date"><time datetime="{esc(date)}">{esc(format_date(date))}</time></p>\n'
+        f'        <div class="entry-meta">\n'
+        f'          <p class="entry-date"><time datetime="{esc(date)}">{esc(format_date(date))}</time></p>\n'
+        f'{listen}'
+        f'        </div>\n'
         f'        <h1 class="entry-title">{esc(entry["title"])}</h1>\n'
         f'        <div class="entry-image-wrap">\n'
         f'          <img src="{esc(image)}" alt="{esc(entry["title"])}" />\n'
@@ -118,7 +157,14 @@ def entry_html(template: str, entry: dict, site_url: str) -> str:
         "publisher": {"@type": "Organization", "name": SITE_NAME, "url": site_url},
         "isPartOf": {"@type": "WebSite", "name": SITE_NAME, "url": site_url},
     }
-    head = f'<base href="../../" />\n<meta name="james-day" content="{day}" />\n' + json_ld(article)
+    audio = audio_src(entry)
+    if audio:
+        content_url = urljoin(site_url, audio)
+        article["audio"] = {"@type": "AudioObject", "name": headline[:110], "contentUrl": content_url}
+        kind = AUDIO_TYPES.get(os.path.splitext(urlsplit(content_url).path)[1].lower())
+        if kind:
+            article["audio"]["encodingFormat"] = kind
+    head =f'<base href="../../" />\n<meta name="james-day" content="{day}" />\n' + json_ld(article)
     return page_html(template, title=f"{headline} | {SITE_NAME}", description=description,
                      canonical=canonical, image=image, og_type="article", head_extra=head,
                      main=entry_markup(entry, "days/" + quote(entry["image"], safe="")))

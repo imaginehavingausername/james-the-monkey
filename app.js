@@ -5,6 +5,16 @@
   const DAYS_DIR = new URL("days/", SITE_ROOT).href.replace(/\/$/, "");
   const INDEX_URL = `${DAYS_DIR}/index.json`;
   const HOME_TITLE = "James the Monkey | A Daily Illustrated Story";
+  // Same markup as LISTEN_ICONS in scripts/build.py: a speaker while idle, pause while playing.
+  const LISTEN_ICONS =
+    '<svg class="icon-listen" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M3.5 9h3l5-4v14l-5-4h-3z" /><path d="M15 9.5a3.5 3.5 0 0 1 0 5" />' +
+    '<path d="M18 6.5a7.8 7.8 0 0 1 0 11" /></svg>' +
+    '<svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true" focusable="false">' +
+    '<path d="M9.5 6v12M14.5 6v12" /></svg>';
+  // The narration script on the Mac uploads readings to Cloudflare R2 and lists them in one
+  // JSON file there (see README). An entry's own `audio` field, if it has one, wins.
+  const NARRATION_INDEX = (document.querySelector('meta[name="narration-index"]')?.content || "").trim();
 
   const els = {
     main: document.getElementById("main"),
@@ -69,6 +79,22 @@
     return div.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
+  // Twin of audio_src() in scripts/build.py. The optional `audio` field is an absolute
+  // http(s) URL (audio hosted elsewhere) or a path inside days/; anything else is ignored.
+  function audioUrl(audio) {
+    if (typeof audio !== "string" || !audio.trim()) return "";
+    const value = audio.trim();
+    if (/^[a-z][a-z0-9+.-]*:|^\/\//i.test(value)) {
+      try {
+        const url = new URL(value);
+        return (url.protocol === "http:" || url.protocol === "https:") && url.host ? url.href : "";
+      } catch (_) {
+        return "";
+      }
+    }
+    return `${DAYS_DIR}/${value.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/")}`;
+  }
+
   function formatDate(isoDate) {
     const d = new Date(`${isoDate}T00:00:00`);
     return d.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
@@ -103,11 +129,16 @@
       if (metaTwitterImage) metaTwitterImage.setAttribute("content", imageUrl);
     }
 
+    const audio = audioUrl(entry.audio);
+    const listen = audio ? listenButton(audio) : "";
     const wrap = document.createElement("article");
     wrap.className = "entry" + (direction === "older" ? " dir-older" : "");
     wrap.dataset.day = String(entry.day);
     wrap.innerHTML = `
-      <p class="entry-date"><time datetime="${escapeHtml(entry.date)}">${formatDate(entry.date)}</time></p>
+      <div class="entry-meta">
+        <p class="entry-date"><time datetime="${escapeHtml(entry.date)}">${formatDate(entry.date)}</time></p>
+        ${listen}
+      </div>
       <h1 class="entry-title">${escapeHtml(entry.title)}</h1>
       <div class="entry-image-wrap">
         <img src="${DAYS_DIR}/${encodeURIComponent(entry.image)}" alt="${escapeHtml(entry.title)}" />
@@ -117,6 +148,11 @@
     `;
     els.main.replaceChildren(wrap);
     attachSwipe(wrap);
+    if (!audio) offerNarration(wrap);
+  }
+
+  function listenButton(src) {
+    return `<button class="listen-btn" type="button" data-audio="${escapeHtml(src)}" data-state="idle" aria-label="Listen to this entry">${LISTEN_ICONS}</button>`;
   }
 
   // ---------- data loading ----------
@@ -173,11 +209,13 @@
       // The build already wrote this entry into the page; keep it instead of
       // flashing a loading state and fetching the same story again.
       attachSwipe(prerendered);
+      offerNarration(prerendered);
       history.replaceState(null, "", isLatest || latest ? SITE_ROOT : entryUrl(dayNumber));
       els.shareBtn.disabled = false;
       return;
     }
     els.shareBtn.disabled = true;
+    stopNarration(); // the reading belongs to the entry being replaced
     renderLoading();
     try {
       const entry = await loadEntry(dayNumber);
@@ -225,6 +263,9 @@
     const previousIndex = index;
     const requestAtRefresh = navigationRequest;
     const previousNewestDay = index.length ? index[index.length - 1].day : null;
+    // Readings may have been uploaded since the tab was opened.
+    narrationIndex = null;
+    offerNarration(els.main.querySelector(".entry[data-day]"));
     try {
       await loadIndex();
     } catch (err) {
@@ -232,8 +273,10 @@
     }
     populateJumpSelect();
     const newestDay = index.length ? index[index.length - 1].day : null;
-    if (wasAtLatest && requestAtRefresh === navigationRequest && newestDay !== null && newestDay !== previousNewestDay) {
-      // They were already looking at "today" -- follow it forward to the new today.
+    if (wasAtLatest && requestAtRefresh === navigationRequest && newestDay !== null &&
+        newestDay !== previousNewestDay && !isNarrating()) {
+      // They were already looking at "today" -- follow it forward to the new today,
+      // unless they're listening to it (e.g. coming back to the tab mid-reading).
       goTo(index.length - 1, "newer", { latest: true });
       return;
     }
@@ -255,6 +298,197 @@
     window.addEventListener("pageshow", (e) => {
       if (e.persisted) refreshIfStale();
     });
+  }
+
+  // ---------- narration ----------
+
+  // One shared player for whichever entry is on screen. preload="none" means no audio
+  // is downloaded until someone presses the button.
+  const narration = new Audio();
+  narration.preload = "none";
+  let narrationButton = null; // the .listen-btn the loaded reading belongs to
+  let narrationStatus = null; // screen-reader announcements
+
+  const LISTEN_LABELS = {
+    idle: "Listen to this entry",
+    loading: "Pause reading",
+    playing: "Pause reading",
+    paused: "Resume reading",
+    error: "Reading unavailable. Try again",
+  };
+
+  function setListenState(state) {
+    if (!narrationButton) return;
+    narrationButton.dataset.state = state;
+    narrationButton.setAttribute("aria-label", LISTEN_LABELS[state]);
+    if ("mediaSession" in navigator) {
+      const playback = state === "playing" || state === "loading" ? "playing" : state === "paused" ? "paused" : "none";
+      navigator.mediaSession.playbackState = playback;
+    }
+  }
+
+  function setListenProgress(fraction) {
+    narrationButton?.style.setProperty("--progress", String(fraction));
+  }
+
+  function announce(message) {
+    if (!narrationStatus) {
+      narrationStatus = document.createElement("p");
+      narrationStatus.className = "visually-hidden";
+      narrationStatus.setAttribute("role", "status");
+      document.body.append(narrationStatus);
+    }
+    narrationStatus.textContent = message;
+  }
+
+  // day number -> reading URL, from the R2 list. Fetched once per page view (and again when
+  // a tab comes back), never cached by Cloudflare's edge because it's JSON.
+  let narrationIndex = null;
+  const READING_FILE = /^[a-z0-9][a-z0-9._-]*\.(mp3|m4a|aac|ogg|opus|wav|webm)$/i;
+
+  function loadNarrationIndex() {
+    if (!NARRATION_INDEX) return Promise.resolve(new Map());
+    if (!narrationIndex) {
+      const request = fetch(new URL(NARRATION_INDEX, document.baseURI), { credentials: "omit" })
+        .then((res) => {
+          if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+          return res.json();
+        })
+        .then(parseNarrationIndex)
+        .catch(() => {
+          if (narrationIndex === request) narrationIndex = null; // try again on the next entry
+          return new Map();
+        });
+      narrationIndex = request;
+    }
+    return narrationIndex;
+  }
+
+  function parseNarrationIndex(data) {
+    const base = new URL(NARRATION_INDEX, document.baseURI);
+    const readings = new Map();
+    const days = data && typeof data.days === "object" && data.days ? data.days : {};
+    for (const [day, item] of Object.entries(days)) {
+      // A bare file name only: readings must sit next to the list, on the same host.
+      const file = item && typeof item === "object" ? item.file : null;
+      if (/^\d+$/.test(day) && typeof file === "string" && READING_FILE.test(file)) {
+        readings.set(Number(day), new URL(file, base).href);
+      }
+    }
+    return readings;
+  }
+
+  async function offerNarration(article) {
+    if (!article || article.querySelector(".listen-btn")) return;
+    const src = (await loadNarrationIndex()).get(Number(article.dataset.day));
+    const meta = article.querySelector(".entry-meta");
+    // The reader may have moved on, or another call added the button, while the list loaded.
+    if (!src || !meta || !article.isConnected || article.querySelector(".listen-btn")) return;
+    meta.insertAdjacentHTML("beforeend", listenButton(src));
+    const button = meta.lastElementChild;
+    button.classList.add("is-arriving");
+    button.addEventListener("animationend", () => button.classList.remove("is-arriving"), { once: true });
+  }
+
+  function isNarrating() {
+    return Boolean(narrationButton) && !narration.paused;
+  }
+
+  function stopNarration() {
+    if (narrationButton) {
+      setListenState("idle");
+      setListenProgress(0);
+    }
+    narrationButton = null;
+    if (narration.getAttribute("src")) {
+      narration.pause();
+      narration.removeAttribute("src");
+      narration.load(); // abandons any download still in progress
+    }
+  }
+
+  function failNarration() {
+    if (!narrationButton) return;
+    setListenState("error");
+    setListenProgress(0);
+    announce("Couldn't play the reading. Try again later.");
+  }
+
+  function describeNarration(button) {
+    const article = button.closest(".entry");
+    if (!article || !("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
+    const image = article.querySelector(".entry-image-wrap img")?.src;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: `Day ${article.dataset.day}: ${article.querySelector(".entry-title")?.textContent ?? ""}`,
+      artist: "James the Monkey",
+      artwork: image ? [{ src: image }] : [],
+    });
+  }
+
+  function toggleNarration(button) {
+    // data-audio is absolute when app.js rendered the entry, and relative to the site
+    // root (the page's <base>) when the build prerendered it.
+    const source = new URL(button.dataset.audio, document.baseURI).href;
+    if (narrationButton !== button || narration.src !== source) {
+      stopNarration();
+      narrationButton = button;
+      narration.src = source;
+      describeNarration(button);
+      if (typeof window.gtag === "function") {
+        window.gtag("event", "narration_play", { day: Number(button.closest(".entry")?.dataset.day) });
+      }
+    }
+    // After a failed load the element can still report paused === false, so an error
+    // always means "try again" rather than "pause".
+    if (!narration.paused && !narration.error) {
+      narration.pause();
+      return;
+    }
+    if (narration.error) narration.load();
+    announce("");
+    setListenState("loading");
+    narration.play()?.catch((err) => {
+      // AbortError: playback was interrupted on purpose, e.g. by moving to another entry.
+      if (err?.name !== "AbortError") failNarration();
+    });
+  }
+
+  function attachNarration() {
+    announce(""); // create the live region up front so later messages are read out
+    els.main.addEventListener("click", (e) => {
+      const button = e.target.closest(".listen-btn");
+      if (button) toggleNarration(button);
+    });
+    narration.addEventListener("playing", () => setListenState("playing"));
+    narration.addEventListener("waiting", () => {
+      if (!narration.paused) setListenState("loading");
+    });
+    narration.addEventListener("pause", () => {
+      // Reaching the end also fires "pause"; "ended" resets the button instead.
+      if (!narration.ended && narrationButton?.dataset.state !== "error") setListenState("paused");
+    });
+    narration.addEventListener("ended", () => {
+      setListenState("idle");
+      setListenProgress(0);
+    });
+    narration.addEventListener("timeupdate", () => {
+      const { currentTime, duration } = narration;
+      if (Number.isFinite(duration) && duration > 0) setListenProgress(Math.min(1, currentTime / duration));
+    });
+    narration.addEventListener("error", () => {
+      if (narration.getAttribute("src")) failNarration();
+    });
+    if ("mediaSession" in navigator) {
+      // Lock-screen and headphone controls.
+      try {
+        navigator.mediaSession.setActionHandler("play", () => {
+          if (narrationButton) toggleNarration(narrationButton);
+        });
+        navigator.mediaSession.setActionHandler("pause", () => narration.pause());
+      } catch (_) {
+        // Older browsers reject some actions; the on-page button still works.
+      }
+    }
   }
 
   // ---------- input handling ----------
@@ -341,6 +575,7 @@
   async function init() {
     const prerendered = els.main.querySelector(".entry[data-day]");
     if (!prerendered) renderLoading();
+    else offerNarration(prerendered); // without waiting for the archive index
     try {
       await loadIndex();
     } catch (err) {
@@ -371,5 +606,8 @@
     await goTo(startPos !== -1 ? startPos : index.length - 1, "newer", { latest: startPos === -1, prerendered });
   }
 
+  // Outside init() so a retry after a failed load doesn't attach it twice, and so a
+  // prerendered entry can be played before the archive index arrives.
+  attachNarration();
   init();
 })();

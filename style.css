@@ -144,6 +144,161 @@ main {
   margin: 0 0 6px;
 }
 
+/* Date on the left, the listen button (when the entry has audio) on the right. */
+.entry-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin: 0 0 6px;
+}
+
+.entry-meta .entry-date {
+  margin: 0;
+  min-width: 0;
+}
+
+/* ---------- Listen button ---------- */
+
+/* Styled like .nav-arrow. The negative margin lets the circle overhang the date line
+   instead of making it taller, so entries with and without audio line up. */
+.listen-btn {
+  position: relative;
+  flex-shrink: 0;
+  width: 32px;
+  height: 32px;
+  margin: -5px 0;
+  padding: 0;
+  border: 1px solid var(--hairline);
+  border-radius: 50%;
+  background: var(--bg);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+/* 44px touch target around the 32px circle. */
+.listen-btn::before {
+  content: "";
+  position: absolute;
+  inset: -7px;
+  border-radius: 50%;
+}
+
+/* Progress ring over the border, drawn while a reading is loaded. app.js sets --progress (0-1). */
+.listen-btn::after {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: 50%;
+  background: conic-gradient(var(--accent-green) calc(var(--progress, 0) * 1turn), transparent 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 2px), #000 calc(100% - 2px));
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.listen-btn svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.listen-btn .icon-pause,
+.listen-btn[data-state="loading"] .icon-listen,
+.listen-btn[data-state="playing"] .icon-listen {
+  display: none;
+}
+
+.listen-btn[data-state="loading"] .icon-pause,
+.listen-btn[data-state="playing"] .icon-pause {
+  display: block;
+}
+
+.listen-btn:hover {
+  border-color: var(--accent-green);
+  background: var(--accent-green-soft);
+}
+
+/* While a reading is loaded, the border is a pale track for the green progress ring. */
+.listen-btn[data-state="loading"],
+.listen-btn[data-state="playing"],
+.listen-btn[data-state="paused"] {
+  border-color: #c3d6c9;
+  background: var(--accent-green-soft);
+}
+
+.listen-btn[data-state="loading"] svg,
+.listen-btn[data-state="playing"] svg,
+.listen-btn[data-state="paused"] svg {
+  stroke: var(--accent-green);
+}
+
+.listen-btn[data-state="playing"]::after,
+.listen-btn[data-state="paused"]::after {
+  opacity: 1;
+}
+
+.listen-btn[data-state="loading"] svg {
+  animation: listen-pulse 900ms ease-in-out infinite alternate;
+}
+
+@keyframes listen-pulse {
+  to {
+    opacity: 0.35;
+  }
+}
+
+.listen-btn[data-state="error"] {
+  border-color: var(--accent-gold);
+  background: var(--accent-gold-soft);
+}
+
+.listen-btn[data-state="error"] svg {
+  stroke: #7a5613;
+}
+
+/* A button added once the R2 list arrives fades in rather than popping. */
+.listen-btn.is-arriving {
+  animation: listen-arrive 240ms ease-out;
+}
+
+@keyframes listen-arrive {
+  from {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .listen-btn[data-state="loading"] svg {
+    animation: none;
+    opacity: 0.6;
+  }
+  .listen-btn.is-arriving {
+    animation: none;
+  }
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
 .entry-title {
   font-family: var(--font-display);
   font-weight: 700;
